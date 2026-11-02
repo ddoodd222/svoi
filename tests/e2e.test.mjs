@@ -108,6 +108,57 @@ try {
   ok(await g1.evaluate(() => document.querySelector('.topbar .title').textContent) === 'Проверка связи', 'название встречи дошло до гостя');
   ok(await host.evaluate(() => !!document.querySelector('.tile.pip')), 'вдвоём: своё окошко в углу');
 
+  // Голосовой звонок: низкая оценка видеополосы не означает плохой звук.
+  // Подменяем только оценку полосы, сам звонок и входящие дорожки настоящие.
+  for (const p of [host, g1]) await p.click('button[aria-label="Выключить камеру"]');
+  try {
+    await host.evaluate(() => {
+      window.__qualityMessages = [];
+      window.__qualitySamples = 0;
+      window.__qualityObserver = new MutationObserver((records) => {
+        for (const r of records) for (const node of r.addedNodes) {
+          if (node.nodeType === 1 && node.matches('.toast')) window.__qualityMessages.push(node.textContent);
+        }
+      });
+      window.__qualityObserver.observe(document.querySelector('.toasts'), { childList: true });
+      window.__qualityRestore = [];
+      for (const pc of window.__pcs.filter((p) => p.connectionState === 'connected')) {
+        const original = pc.getStats;
+        window.__qualityRestore.push(() => { pc.getStats = original; });
+        pc.getStats = async (...args) => {
+          const report = await original.apply(pc, args);
+          window.__qualitySamples++;
+          return new Map([...report].map(([id, s]) => [id, s.type === 'candidate-pair'
+            ? { ...s, availableOutgoingBitrate: 100000 } : s]));
+        };
+      }
+      if (!window.__qualityRestore.length) throw new Error('Нет живого соединения для проверки видеополосы');
+    });
+    await host.waitForFunction(() => window.__qualitySamples >= 2, { timeout: 15000 });
+    ok(await host.evaluate(() => !window.__qualityMessages.some((t) => /видео.*пауз|видео снова/iu.test(t))),
+      'голос без камеры: нет ложных уведомлений о видеопаузе');
+    await host.click('button[aria-label="Включить камеру"]');
+    await waitFor(host, () => [...document.querySelectorAll('.toast')].some((t) => /видео.*пауз/iu.test(t.textContent)),
+      'включили камеру на слабом канале — предупреждение о паузе появилось', 15000);
+    await host.click('button[aria-label="Выключить камеру"]');
+    await waitFor(host, () => !document.querySelector('.toast.video-quality'), 'выключили камеру — предупреждение убрано');
+    ok(await host.evaluate(() => !window.__qualityMessages.some((t) => /видео снова/iu.test(t))),
+      'выключение камеры не объявляет «видео снова идёт»');
+    await waitFor(g1, () => ![...document.querySelectorAll('.tile.remote .state')].some((t) => /Видео/iu.test(t.textContent)),
+      'у собеседника нет предупреждений о выключенной камере');
+  } finally {
+    await host.evaluate(() => {
+      window.__qualityObserver?.disconnect();
+      for (const restore of window.__qualityRestore || []) restore();
+    });
+    for (const p of [host, g1]) {
+      const off = await p.$('button[aria-label="Включить камеру"]');
+      if (off) await off.click();
+    }
+  }
+  for (const p of [host, g1]) await waitFor(p, () => [...document.querySelectorAll('.tile.remote video')].some((v) => !v.hidden && v.videoWidth > 0),
+    `после проверки камера снова работает у ${p.tag}`);
+
   // ---------- Гость 2 ----------
   const g2 = await open('g2');
   const code2 = await joinAsGuest(g2, link, 'Петя');

@@ -485,14 +485,18 @@ function startCall(opts) {
   room.addEventListener('phase', (e) => onPhase(e.detail));
   room.addEventListener('members', () => onMembers());
   room.addEventListener('peer', () => scheduleRender());
-  room.addEventListener('local', () => { scheduleRender(); native.callActive(true, media.state()); syncMediaSession(); });
+  room.addEventListener('local', () => {
+    scheduleRender(); native.callActive(true, media.state()); syncMediaSession();
+    if (!media.state().cam) call?.screen?.toasts.querySelectorAll('.video-quality').forEach((t) => t.remove());
+  });
   room.addEventListener('knocks', (e) => onKnocks(e.detail));
   room.addEventListener('chat', (e) => onChat(e.detail));
   room.addEventListener('chat-update', (e) => onChatUpdate(e.detail));
   room.addEventListener('react', (e) => showReaction(e.detail));
   room.addEventListener('vpause', (e) => {
+    if (!media.state().cam) return;
     const name = room.members.get(e.detail.id)?.name || 'Собеседник';
-    toast(e.detail.on ? `${name}: связь слабая. Ваше видео на паузе, чтобы не пропадал звук.` : `${name}: связь получше. Видео снова идёт.`);
+    toast(e.detail.on ? `${name}: связь слабая. Ваше видео на паузе, чтобы не пропадал звук.` : `${name}: связь получше. Видео снова идёт.`, { kind: 'video-quality' });
   });
   room.addEventListener('levels', (e) => onLevels(e.detail));
   room.addEventListener('host', () => renderBanners());
@@ -864,7 +868,7 @@ function renderStage() {
     t.avatarText.textContent = initials(m.name);
     const quiet = !me && volOf(m.id) === 0 ? h('span', { class: 'quiet', title: 'У вас звук этого человека выключен' }, icon('volumeOff')) : null;
     const q = !me && conn?.state === 'connected' ? conn.q : null;
-    const net = q === 'weak' || q === 'bad' ? h('span', { class: 'net ' + q, title: q === 'bad' ? 'Плохая связь: картинка может замирать' : 'Слабая связь' }, icon('signal')) : null;
+    const net = q === 'weak' || q === 'bad' ? h('span', { class: 'net ' + q, title: q === 'bad' ? 'Плохая связь: возможны задержки и обрывы' : 'Слабая связь' }, icon('signal')) : null;
     const parts = voiceParts(me ? media.voice : st.voice);
     const vname = parts.map((v) => v.name).join(' + ');
     const vb = parts.length ? h('span', { class: 'voice-badge', title: 'Голос: ' + vname, 'aria-label': 'Голос: ' + vname }, parts.map((v) => v.emoji).join('')) : null;
@@ -876,9 +880,9 @@ function renderStage() {
       if (conn.state === 'failed') { stateText = 'Не удаётся соединиться напрямую'; bad = true; }
       if (conn.state !== 'connected' && room.channel?.isLegacy(m.id)) { stateText = 'У собеседника старая версия. Пусть обновит приложение'; bad = true; }
       if (conn.state === 'connected' && st.cam && conn.remotePaused) stateText = 'Видео на паузе: слабая связь. Звук идёт';
-      else if (conn.state === 'connected' && conn.frozen) stateText = 'Видео подтормаживает: слабая связь';
+      else if (conn.state === 'connected' && st.cam && conn.frozen) stateText = 'Видео подтормаживает: слабая связь';
     }
-    t.el.classList.toggle('stale', !me && !!conn?.frozen && !paused);
+    t.el.classList.toggle('stale', !me && st.cam && !!conn?.frozen && !paused);
     replace(t.state, stateText ? h('span', { class: bad ? 'bad' : '', text: stateText }) : null);
     // Сменить камеру — кнопка на своём окошке, как в Telegram: на телефоне так не теснятся кнопки внизу.
     replace(t.corner, me && isTouch && meSt.cam ? h('button', {

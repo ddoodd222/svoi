@@ -8,6 +8,7 @@
     "e2e": "node e2e.test.mjs",
     "audio": "node audio.test.mjs",
     "adapt": "node adapt.test.mjs",
+    "quality": "node --test quality.test.mjs",
     "beauty": "node beauty.test.mjs",
     "voices": "node voices.test.mjs",
     "games": "node games.test.mjs",

@@ -1017,6 +1017,7 @@ class Conn {
     this.q = null; // качество связи: good, weak, bad
     this.reacts = [];
     this.adapt = newAdapt(); // ступенька качества нашего видео для этого собеседника
+    this.localPaused = false; // пауза именно включённой камеры, а не просто низкая ступенька
     this.remotePaused = false; // собеседник поставил своё видео нам на паузу из-за связи
     this.frozen = false; // видео собеседника застыло
     this.lastFrames = -1;
@@ -1043,6 +1044,7 @@ class Conn {
     this._wireDc(this.dc);
     this._dropIncoming();
     this.adapt = newAdapt();
+    this.localPaused = false;
     this.remotePaused = false;
     this.frozen = false;
     this.lastFrames = -1;
@@ -1217,6 +1219,7 @@ class Conn {
       if (t.sender.track !== want) t.sender.replaceTrack(want).catch(() => {});
     });
     this.sendDc(this.room.localState());
+    this._syncVideoActivity();
     this.tune();
   }
 
@@ -1253,6 +1256,11 @@ class Conn {
         // Голос — только короткие имена эффектов латиницей через «+»: чужой текст через них не пролезет.
         const voice = typeof msg.voice === 'string' && /^[a-z+]{1,60}$/.test(msg.voice) ? msg.voice : 'normal';
         this.remote = { mic: !!msg.mic, cam: !!msg.cam, screen: !!msg.screen, voice };
+        if (!this.remote.cam) {
+          this.remotePaused = false;
+          this.frozen = false;
+          this.lastFrames = -1;
+        }
         this.emit();
       } else if (msg.t === 'chat' && typeof msg.text === 'string') {
         const name = this.room.members.get(this.id)?.name || 'Гость';
@@ -1269,7 +1277,7 @@ class Conn {
       } else if (msg.t === 'game' && msg.g && typeof msg.g === 'object') {
         this.room.emit('game', { from: this.id, msg: msg.g });
       } else if (msg.t === 'vpause') {
-        this.remotePaused = !!msg.on;
+        this.remotePaused = this.remote.cam && !!msg.on;
         this.emit();
       } else if (msg.t === 'ping') {
         // просто признак жизни
@@ -1347,16 +1355,27 @@ class Conn {
     this.room.emit('chat-update', { id, from: this.id, failed: true });
   }
 
-  // Ступенька качества нашего видео для этого собеседника. Пауза — сообщаем ему, чтобы показал аватар, а не застывший кадр.
+  // Без камеры и экрана видеополосу не оцениваем. В голосовом звонке она может быть
+  // низкой даже при чистом звуке; раньше это запускало ложные паузы и уведомления.
+  _syncVideoActivity() {
+    const { cam, screen } = this.room.media.state();
+    if (!cam && !screen) this.adapt = newAdapt();
+    const on = cam && this.adapt.level === PAUSE;
+    if (on !== this.localPaused) {
+      this.localPaused = on;
+      this.sendDc({ t: 'vpause', on });
+      // Выключить камеру — не то же самое, что восстановить её после слабой связи.
+      if (cam) this.room.emit('vpause', { id: this.id, on });
+    }
+  }
+
+  // Экран тоже подстраивается, но сообщения о паузе относятся только к камере.
   _adaptVideo(bwe, loss) {
     const before = this.adapt.level;
-    const after = stepAdapt(this.adapt, { bwe, loss });
-    if (after === before) return;
-    this.tune();
-    if ((after === PAUSE) !== (before === PAUSE)) {
-      this.sendDc({ t: 'vpause', on: after === PAUSE });
-      this.room.emit('vpause', { id: this.id, on: after === PAUSE });
-    }
+    const { cam, screen } = this.room.media.state();
+    if (cam || screen) stepAdapt(this.adapt, { bwe, loss });
+    this._syncVideoActivity();
+    if (this.adapt.level !== before) this.tune();
   }
 
   // Соединение пересоздаётся или закрывается: недошедшие фото уже не дойдут.
@@ -1369,6 +1388,7 @@ class Conn {
     const pc = this.pc;
     if (!pc || pc.connectionState !== 'connected') { if (this.q) { this.q = null; this.emit(); } return; }
     const r = await pc.getStats();
+    if (pc !== this.pc || pc.connectionState !== 'connected') return;
     let rtt = null, lost = 0, recv = 0, bwe = null, vloss = null, frames = null;
     const camMid = pc.getTransceivers()[SLOT.cam]?.mid;
     r.forEach((s) => {
