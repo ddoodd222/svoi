@@ -15,6 +15,7 @@ export const GAMES = {
 };
 
 const isTag = (s) => typeof s === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(s);
+const isGame = (kind) => typeof kind === 'string' && Object.hasOwn(GAMES, kind);
 const randomTag = () => { const u = new Uint8Array(9); crypto.getRandomValues(u); return btoa(String.fromCharCode(...u)).replace(/[+/=]/g, (c) => ({ '+': '-', '/': '_', '=': '' }[c])); };
 
 // Ходы в коротких строках: так вид игрока помещается в одно сообщение даже с полной рукой.
@@ -115,7 +116,7 @@ export class Games extends EventTarget {
   // ---------- ведущий ----------
 
   create(kind) {
-    if (this.lobby || !GAMES[kind]) return;
+    if (this.lobby || !isGame(kind)) return;
     this.ended = null;
     this.invite = null;
     this.lobby = { gid: randomTag(), kind, host: this.me, players: [this.me], started: false };
@@ -139,10 +140,11 @@ export class Games extends EventTarget {
   // Ещё раз тем же составом (кто ещё в звонке и не ушёл из-за стола).
   rematch() {
     const l = this.lobby;
-    if (!this.isHost || !l) return;
+    if (!this.isHost || !l || this.state?.phase !== 'over') return;
     l.players = l.players.filter((id) => id === this.me || this.room.members.has(id));
     if (l.players.length < GAMES[l.kind].players.min) return;
     this.state = GAMES[l.kind].create(l.players);
+    l.started = true;
     this._broadcast({ op: 'lobby', ...this._lobbyMsg() });
     this._push();
   }
@@ -158,9 +160,15 @@ export class Games extends EventTarget {
     }
   }
 
-  _hostMove(from, move) {
+  _hostMove(from, move, seq) {
     const l = this.lobby;
     if (!this.isHost || !l?.started || !this.state || !l.players.includes(from) || !move) return;
+    // На слабой сети старый клик может приехать после чужого хода или новой раздачи.
+    // Сначала вернуть актуальный расклад. Старые версии без seq по-прежнему совместимы.
+    if (seq !== undefined && (!Number.isSafeInteger(seq) || seq !== this.seq)) {
+      if (from !== this.me) this.room.sendGame(from, { op: 'view', gid: l.gid, seq: this.seq, view: this._viewFor(from) });
+      return;
+    }
     const r = GAMES[l.kind].apply(this.state, from, move);
     if (r.ok) this._push();
     else if (from !== this.me) this.room.sendGame(from, { op: 'view', gid: l.gid, seq: this.seq, view: this._viewFor(from) }); // снять «жду ответа»
@@ -219,7 +227,7 @@ export class Games extends EventTarget {
     this.pending = true;
     clearTimeout(this.pendingTimer);
     this.pendingTimer = setTimeout(() => { this.pending = false; this.emit(); }, 4000);
-    this.room.sendGame(l.host, { op: 'move', gid: l.gid, move: encodeMove(m) });
+    this.room.sendGame(l.host, { op: 'move', gid: l.gid, seq: this.viewSeq, move: encodeMove(m) });
     this.emit();
   }
 
@@ -246,6 +254,8 @@ export class Games extends EventTarget {
 
   _localEnd(reason) {
     clearTimeout(this.joinTimer);
+    clearTimeout(this.pendingTimer);
+    this.lost.clear();
     this.lobby = null;
     this.view = null;
     this.viewSeq = 0; // у следующего стола счёт обновлений начнётся заново
@@ -271,11 +281,11 @@ export class Games extends EventTarget {
     if (!g || typeof g !== 'object' || !isTag(g.gid)) return;
     const l = this.lobby;
     if (g.op === 'invite') {
-      if (from !== g.host || !GAMES[g.kind] || !Array.isArray(g.players) || g.players.length > 8 || l || this.declined.has(g.gid)) return;
+      if (from !== g.host || !isGame(g.kind) || !Array.isArray(g.players) || g.players.length > GAMES[g.kind].players.max || l || this.declined.has(g.gid)) return;
       this.invite = { gid: g.gid, kind: g.kind, host: g.host, players: g.players.filter(isTag) };
       this.emit();
     } else if (g.op === 'lobby') {
-      if (!GAMES[g.kind] || !Array.isArray(g.players)) return;
+      if (!isGame(g.kind) || !Array.isArray(g.players)) return;
       const players = g.players.filter(isTag).slice(0, 8);
       if (l && l.gid === g.gid && from === l.host) {
         if (!players.includes(this.me)) {
@@ -287,6 +297,7 @@ export class Games extends EventTarget {
           return;
         }
         l.confirmed = true;
+        clearTimeout(this.joinTimer);
         l.players = players;
         l.started = !!g.started;
         this._rememberNames();
@@ -297,7 +308,10 @@ export class Games extends EventTarget {
         this.emit();
       }
     } else if (g.op === 'join') {
-      if (!this.isHost || l.gid !== g.gid) { if (!l) this.room.sendGame(from, { op: 'end', gid: g.gid, reason: 'Этот стол уже закрыт.' }); return; }
+      if (!this.isHost || l.gid !== g.gid) {
+        if (!l || l.gid !== g.gid) this.room.sendGame(from, { op: 'end', gid: g.gid, reason: 'Этот стол уже закрыт.' });
+        return;
+      }
       if (!this.room.members.has(from)) return;
       // Повтор просьбы от того, кто уже за столом: просто подтвердить списком.
       if (l.players.includes(from)) { this.room.sendGame(from, { op: 'lobby', ...this._lobbyMsg() }); return; }
@@ -315,9 +329,9 @@ export class Games extends EventTarget {
       this.emit();
     } else if (g.op === 'move') {
       // Ход в стол, которого здесь уже нет (ведущий перезагрузил страницу): сказать, что стол закрыт.
-      if (!l || l.gid !== g.gid) { if (!l) this.room.sendGame(from, { op: 'end', gid: g.gid, reason: 'Стол закрыт: ведущий перезагружает страницу.' }); return; }
+      if (!l || l.gid !== g.gid) { this.room.sendGame(from, { op: 'end', gid: g.gid, reason: 'Этот стол уже закрыт.' }); return; }
       if (!this.isHost) return;
-      this._hostMove(from, decodeMove(g.move));
+      this._hostMove(from, decodeMove(g.move), g.seq);
     } else if (g.op === 'tick') {
       if (l && l.gid === g.gid && from === l.host) this.lastTick = Date.now();
       else if (!l || l.gid !== g.gid) this.room.sendGame(from, { op: 'quit', gid: g.gid }); // меня за этим столом нет
@@ -361,6 +375,7 @@ export class Games extends EventTarget {
   dispose() {
     clearInterval(this.watch);
     clearTimeout(this.joinTimer);
+    clearTimeout(this.pendingTimer);
     if (this.isHost && this.lobby) this._end('Ведущий выходит из звонка, стол закрыт.');
     else if (this.lobby) { this.room.sendGame(this.lobby.host, { op: 'quit', gid: this.lobby.gid }); this._localEnd(null); }
     this.room.removeEventListener('game', this.onMsg);

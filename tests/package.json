@@ -12,6 +12,8 @@
     "beauty": "node beauty.test.mjs",
     "voices": "node voices.test.mjs",
     "games": "node games.test.mjs",
+    "games-session": "node --test games-session.test.mjs",
+    "games-ui": "node games-ui.test.mjs",
     "games-e2e": "node games-e2e.test.mjs"
   },
   "devDependencies": {

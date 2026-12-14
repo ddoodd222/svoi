@@ -14,20 +14,41 @@ const RULES = {
     'Козырь — масть открытой карты под колодой. Первым ходит тот, у кого младший козырь.',
     'Бьют старшей картой той же масти или любым козырем. Не можете или не хотите — «Беру».',
     'Подкидывают все, кроме отбивающегося: карты тех достоинств, что уже на столе. Всё отбито и подкидывать нечего — «Бито».',
+    'За один отбой — не больше шести карт и не больше, чем было у отбивающегося в начале.',
     'После отбоя добирают до шести. Колода кончилась — кто без карт, тот вышел. Последний с картами — дурак.',
   ],
   eights: [
     'Кладите карту той же масти или того же достоинства, что сверху.',
     'Восьмёрка — на что угодно, и вы называете масть. Семёрка: следующий берёт две и пропускает ход. Туз: следующий пропускает ход.',
-    'Нечем ходить — возьмите карту, потом можно сходить или сказать «пас».',
+    'Можно сходить или взять одну карту. После добора — сходить подходящей картой с руки или сказать «пас».',
+    'Колода кончилась — сброс перемешивается, верхняя карта остаётся. Если брать нечего, можно сразу сказать «пас».',
     'Кто первым избавится от всех карт, тот победил.',
+    'Все спасовали и брать нечего — выигрывает тот, у кого меньше карт. При равенстве — первый по порядку за столом.',
   ],
 };
 
 // opts.confirm(title, text, okText) → Promise<boolean>: окно подтверждения в стиле приложения.
 export function renderGame(el, games, opts = {}) {
   if (opts.confirm) el._confirm = opts.confirm;
-  const ui = el._ui || (el._ui = { sel: null, eight: null });
+  const gid = games.lobby?.gid;
+  const sameTable = !!gid && el._ui?.gid === gid;
+  const ui = sameTable ? el._ui : (el._ui = { gid, sel: null, eight: null });
+  const scroll = sameTable ? {
+    hand: el.querySelector('.g-hand')?.scrollLeft || 0,
+    seats: el.querySelector('.g-seats-row')?.scrollLeft || 0,
+    top: el.scrollTop,
+    rules: el.querySelector('.g-rules')?.open || false,
+  } : { hand: 0, seats: 0, top: 0, rules: false };
+  renderTable(el, games, ui);
+  // Входящие ходы обновляют стол, но не сбрасывают то, что человек читает и листает.
+  const hand = el.querySelector('.g-hand'), seats = el.querySelector('.g-seats-row'), info = el.querySelector('.g-rules');
+  if (info) info.open = scroll.rules;
+  if (hand) hand.scrollLeft = scroll.hand;
+  if (seats) seats.scrollLeft = scroll.seats;
+  el.scrollTop = scroll.top;
+}
+
+function renderTable(el, games, ui) {
   el.className = 'game';
   const g = games;
   if (!g.lobby) {
@@ -59,7 +80,7 @@ function lobby(el, g, kind) {
       h('h3', {}, kind.emoji + ' ' + kind.name),
       h('p', { class: 'hint', text: g.isHost
         ? `Все в звонке получили приглашение. Играют от ${kind.players.min} до ${kind.players.max}.`
-        : 'Вы за столом. Ждём, пока ведущий начнёт.' }),
+        : l.confirmed === false ? 'Просимся за стол. Ждём подтверждения ведущего.' : 'Вы за столом. Ждём, пока ведущий начнёт.' }),
       h('ul', { class: 'g-seats' }, l.players.map((id) => h('li', {},
         h('b', { raw: g.nameOf(id) }), id === l.host ? h('small', { text: 'ведущий' }) : null))),
       rules(l.kind),
@@ -170,6 +191,7 @@ function durak(el, g, v, ui) {
   let status;
   // В игре можно жёстче, чем в звонке: и так понятно, что это игра (владелец 2026-10-30).
   if (over) status = v.loser ? (v.loser === me ? 'Дурак — вы. Ну и лох, конечно.' : `Дурак — ${g.nameOf(v.loser)}. Ну и лох, конечно.`) : 'Ничья: все вышли разом, дураков нет.';
+  else if (g.pending) status = 'Ждём подтверждения хода…';
   else if (v.out.includes(me)) status = 'Вы без карт — вы на свободе. Досмотрите, кто останется дураком.';
   else if (isDef) status = v.taking ? 'Вы берёте. Ждём, подкинут ли ещё.' : v.table.some((x) => !x.d)
     ? (ui.sel ? 'Теперь нажмите карту на столе, которую бьёте.' : 'Отбивайтесь: нажмите свою карту. Или «Беру».') : 'Всё отбито. Ждём, подкинут ли ещё.';
@@ -243,7 +265,8 @@ function eights(el, g, v, ui) {
   if (over) {
     const who = v.winner === me ? 'Победа ваша! Остальным — реванш.' : `Победа: ${g.nameOf(v.winner)}.`;
     status = v.last?.type === 'stuck' ? 'Тупик: брать нечего, и ходить никому нечем. Побеждает тот, у кого меньше всех карт. ' + who : who;
-  } else if (v.turn === me) {
+  } else if (g.pending) status = 'Ждём подтверждения хода…';
+  else if (v.turn === me) {
     status = ui.eight ? 'Какую масть заказываете?'
       : v.drawn ? 'Сходите подходящей картой или скажите «пас».'
       : `Ваш ход: ${SUIT_SIGN[v.suit]} ${SUIT_NAME[v.suit]} или ${rankLabel(v.top)}. Восьмёрка — на что угодно.` + (canDraw ? ' Нечем — возьмите карту.' : '');
