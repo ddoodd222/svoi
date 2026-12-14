@@ -25,7 +25,16 @@ const KIND_ONE_Z = 0x65; // одному, в личном конверте, сж
 // Крупные сообщения (описание соединения весит 6–10 КБ) сжимаем: без VPN в России
 // соединение с сервером пропускает около 12 пакетов, и несжатое описание в них не помещается.
 const ZIP_FROM = 900;
-const CAN_ZIP = typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
+// Наличие самих классов не гарантирует поддержку deflate-raw. Иначе просьба
+// войти доходит, а большие описания звонка невозможно ни отправить, ни прочесть.
+function supportsCompression() {
+  try {
+    new CompressionStream('deflate-raw');
+    new DecompressionStream('deflate-raw');
+    return true;
+  } catch { return false; }
+}
+const CAN_ZIP = supportsCompression();
 // Свои же сообщения обычно пропускаем. Кроме двух: так второе устройство хозяина (вошедшее по коду хозяина)
 // замечает первое и получает сохранённые настройки комнаты.
 const SELF_OK = new Set(['hello', 'state']);
@@ -43,7 +52,6 @@ export class SecureChannel {
     this.seenNonce = new Map();
     this.online = false;
     this.zip = new Set([identity.id]); // кто умеет читать сжатое
-    this.legacy = new Set(); // у кого старая версия: шлёт без отметки о сжатии
     this.links = BROKERS.map((url) => new MqttLink(url, room.topic, {
       onMessage: (b) => this._onRaw(b).catch(() => {}),
       onState: () => this._state(),
@@ -61,13 +69,10 @@ export class SecureChannel {
     this._state();
   }
 
-  wake() { this.links.forEach((l) => l.wake()); }
+  wake(networkChanged = false) { this.links.forEach((l) => l.wake(networkChanged)); }
 
   // Для диагностики: какие посредники сейчас на связи.
   status() { return this.links.map((l) => ({ name: l.url.split('/')[2].split(':')[0], ready: l.ready, tight: l.tight, rotations: l.rotations })); }
-
-  // У участника старая версия приложения: сжатые сообщения он не прочитает, а его крупные до нас не дойдут.
-  isLegacy(id) { return this.legacy.has(id); }
 
   _state() {
     const on = this.links.some((l) => l.ready);
@@ -142,8 +147,8 @@ export class SecureChannel {
     if (peer.id !== msg.from) return;
     if (!(await C.verify(peer, C.enc(outer.m), C.unb64u(outer.s)))) return;
     this.seenNonce.set(msg.n, Date.now() + 2 * MAX_SKEW);
-    if (msg.z === 1) { this.zip.add(msg.from); this.legacy.delete(msg.from); }
-    else if (msg.from !== this.me.id) { this.zip.delete(msg.from); this.legacy.add(msg.from); }
+    if (msg.z === 1) this.zip.add(msg.from);
+    else if (msg.from !== this.me.id) this.zip.delete(msg.from);
 
     const body = msg.body;
     if (body === null || typeof body !== 'object' || Array.isArray(body)) return;

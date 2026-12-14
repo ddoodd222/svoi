@@ -3,7 +3,7 @@
 
 import { MqttLink } from './mqtt.js';
 import { BROKERS } from './signal.js';
-import { STUN } from './room.js';
+import { STUN, turnUrls } from './room.js';
 import { randomBytes, hex } from './crypto.js';
 
 const SIZES = [500, 4000, 12000, 24000, 48000];
@@ -42,25 +42,31 @@ export async function checkBroker(url, onStep) {
   return res;
 }
 
-// STUN: узнаёт ли устройство свой адрес в интернете через этот сервер.
-export async function checkStun(urls, extra = {}) {
-  const pc = new RTCPeerConnection({ iceServers: [{ urls, ...extra }], iceTransportPolicy: extra.username ? 'relay' : 'all' });
-  pc.createDataChannel('check');
+// Для TURN нужен именно адрес ретранслятора. Обычный внешний адрес не подходит.
+export async function checkStun(urls, extra) {
+  const relay = !!extra;
   const types = new Set();
-  const addrs = new Set();
   let firstPublic = null;
   const t0 = performance.now();
-  pc.onicecandidate = (e) => {
-    if (!e.candidate) return;
-    const type = e.candidate.type || (/ typ (\w+)/.exec(e.candidate.candidate) || [])[1];
-    if (type) types.add(type);
-    if (type === 'srflx') { const m = / ([0-9a-f.:]+) \d+ typ srflx/i.exec(e.candidate.candidate); if (m) addrs.add(m[1]); }
-    if ((type === 'srflx' || type === 'relay') && firstPublic === null) firstPublic = Math.round(performance.now() - t0);
-  };
-  await pc.setLocalDescription(await pc.createOffer());
-  await until(() => pc.iceGatheringState === 'complete' || firstPublic !== null, 6000);
-  pc.close();
-  return { urls, types: [...types], publicMs: firstPublic, addrs: [...addrs] };
+  let pc;
+  try {
+    pc = new RTCPeerConnection({
+      iceServers: [{ urls: relay ? turnUrls(urls) : urls, ...extra }],
+      iceTransportPolicy: relay ? 'relay' : 'all',
+    });
+    pc.createDataChannel('check');
+    pc.onicecandidate = (e) => {
+      if (!e.candidate) return;
+      const type = e.candidate.type || (/ typ (\w+)/.exec(e.candidate.candidate) || [])[1];
+      if (type) types.add(type);
+      if (type === (relay ? 'relay' : 'srflx') && firstPublic === null) firstPublic = Math.round(performance.now() - t0);
+    };
+    await pc.setLocalDescription(await pc.createOffer());
+    await until(() => pc.iceGatheringState === 'complete' || firstPublic !== null, 6000);
+  } catch {
+    return { types: [], publicMs: null, error: true };
+  } finally { pc?.close(); }
+  return { types: [...types], publicMs: firstPublic };
 }
 
 function until(fn, ms) {

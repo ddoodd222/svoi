@@ -24,6 +24,15 @@ const CODE_TRIES = 5; // столько неверных кодов входа �
 // Российских серверов в списке нет намеренно: STUN-сервер видит настоящий адрес устройства.
 export const STUN = ['stun:stun.cloudflare.com:3478', 'stun:global.stun.twilio.com:3478', 'stun:stun.l.google.com:19302'];
 const GATHER_WAIT = 2000; // сколько ждём адреса до отправки; поздние досылаются отдельно
+const RESEND_AFTER = 2500; // при потере первого описания сохраняем тот же сеанс
+
+// У обычного turn: без указания транспорта браузер может проверить только UDP.
+// Запрашиваем TCP у того же сервера на том же порту. Явный выбор и TLS не меняем.
+export function turnUrls(urls) {
+  const list = new Set(Array.isArray(urls) ? urls : [urls]);
+  for (const url of [...list]) if (/^turn:[^?\s]+$/i.test(url)) list.add(url + '?transport=tcp');
+  return [...list];
+}
 
 // Порядок дорожек одинаковый у всех: микрофон, камера, экран, звук экрана.
 export const SLOTS = ['audio', 'video', 'video', 'audio'];
@@ -105,7 +114,20 @@ export class Room extends EventTarget {
     this.keys = await C.roomKeys(this.secret);
     this.channel = new SecureChannel(this.keys, this.me, {
       onMessage: (m) => this._onSignal(m).catch((e) => console.warn('signal', m.type, e)),
-      onState: (on) => this.emit('signal', { online: on }),
+      onState: (on) => {
+        if (this.closed) return;
+        this.emit('signal', { online: on });
+        if (!on) { this.signalLost = true; return; }
+        if (this.isHost && this.session) this._hello()?.catch(() => {});
+        if (!this.isHost && this.signalLost) this._knock().catch(() => {});
+        if (this.signalLost) {
+          for (const c of this.conns.values()) {
+            if (c.retryPending || !c.ready) c.nudge(c.retryPending || this.networkPending);
+          }
+        }
+        this.networkPending = false;
+        this.signalLost = false;
+      },
     });
     this.channel.start();
     this.media.addEventListener('change', this.onMediaChange);
@@ -296,13 +318,19 @@ export class Room extends EventTarget {
       const conn = this.phase === 'joined' && this.members.has(from) ? this.conns.get(from) : null;
       if (!conn) {
         // Предложение от того, кого ещё нет в нашем списке: подождать список от хозяина.
-        if (type === 'offer' && this.pendingOffers.size < 20) this.pendingOffers.set(from, { body, until: Date.now() + 10000 });
+        if (type === 'offer') {
+          const pending = this.pendingOffers.get(from);
+          const stamp = offerTime(body, ts);
+          if (pending ? stamp >= pending.stamp : this.pendingOffers.size < 20) {
+            this.pendingOffers.set(from, { body, stamp, until: Date.now() + 10000 });
+          }
+        }
         return;
       }
-      if (type === 'offer') await conn.onOffer(body);
+      if (type === 'offer') await conn.onOffer(body, offerTime(body, ts));
       else if (type === 'answer') await conn.onAnswer(body);
       else if (type === 'ice') await conn.onIce(body);
-      else conn.onRestartRequest();
+      else conn.onRestartRequest(body);
     }
   }
 
@@ -835,21 +863,18 @@ export class Room extends EventTarget {
     this.myCode = this.codes.get(this.me.id + '|' + next.get(this.me.id).r) || this.myCode;
     if (!wasJoined) this.setPhase('joined');
     this._syncConns();
-    for (const [id, p] of this.pendingOffers) {
-      this.pendingOffers.delete(id);
-      if (p.until > Date.now() && this.conns.has(id)) this.conns.get(id).onOffer(p.body).catch(() => {});
-    }
     this.emit('members');
   }
 
   // ---------- Соединения ----------
 
-  iceConfig() {
-    const servers = [{ urls: STUN }];
-    if (this.turn?.urls) servers.push({ urls: this.turn.urls, username: this.turn.username, credential: this.turn.credential });
+  iceConfig(tryRelay = false) {
+    const relay = this.relayOnly || (tryRelay && !!this.turn?.urls);
+    const servers = relay ? [] : [{ urls: STUN }];
+    if (this.turn?.urls) servers.push({ urls: turnUrls(this.turn.urls), username: this.turn.username, credential: this.turn.credential });
     return {
       iceServers: servers,
-      iceTransportPolicy: this.relayOnly && this.turn?.urls ? 'relay' : 'all',
+      iceTransportPolicy: relay ? 'relay' : 'all',
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     };
@@ -863,7 +888,12 @@ export class Room extends EventTarget {
       const conn = new Conn(this, m);
       this.conns.set(m.id, conn);
       conn.start();
+      // Предложение иногда опережает список, в том числе от временного хозяина.
+      const pending = this.pendingOffers.get(m.id);
+      this.pendingOffers.delete(m.id);
+      if (pending?.until > Date.now()) conn.onOffer(pending.body, pending.stamp);
     }
+    for (const [id, p] of this.pendingOffers) if (p.until <= Date.now()) this.pendingOffers.delete(id);
     for (const c of this.conns.values()) c.tune();
   }
 
@@ -933,16 +963,23 @@ export class Room extends EventTarget {
     this.emit('levels', levels);
   }
 
-  // Вкладка вернулась из фона: сразу переподключиться к посредникам и добить зависшие соединения.
-  nudge() {
+  // После смены сети старый WebSocket может выглядеть открытым ещё десятки секунд.
+  // Рабочие звонки при этом продолжаются независимо от служебных сообщений.
+  nudge(networkChanged = false) {
     if (this.closed) return;
-    this.channel?.wake();
-    for (const c of this.conns.values()) if (c.state !== 'connected') c.nudge();
+    if (networkChanged && this.channel) {
+      if (Date.now() - (this.lastNetworkChange || 0) < 1500) return;
+      this.lastNetworkChange = Date.now();
+      this.networkPending = this.signalLost = true;
+    }
+    this.channel?.wake(networkChanged);
+    if (this.channel?.online) for (const c of this.conns.values()) if (!c.ready) c.nudge();
   }
 
   // ---------- Выход ----------
 
   _leaveCall() {
+    this.pendingOffers.clear();
     for (const c of this.conns.values()) c.close();
     this.conns.clear();
     this.emit('members');
@@ -995,6 +1032,12 @@ export class Room extends EventTarget {
 
 // ---------- Соединение с одним участником ----------
 
+// У всех повторов одно время создания. Сравниваем только часы отправителя,
+// для старых клиентов используем время из подписанного сообщения.
+function offerTime(body, ts) {
+  return Number.isSafeInteger(body.started) && body.started <= ts ? body.started : ts;
+}
+
 class Conn {
   constructor(room, member) {
     this.room = room;
@@ -1011,6 +1054,8 @@ class Conn {
     this.lastAlive = Date.now();
     this.timer = null;
     this.failures = 0;
+    this.recentOffers = new Set();
+    this.earlyIce = new Map();
     this.info = { local: new Set(), remote: new Set(), blocked: false };
     this.pendingIce = [];
     this.incoming = new Map(); // фото, которые сейчас приходят
@@ -1036,9 +1081,18 @@ class Conn {
     return this.room.channel.learn(this.member.pk);
   }
 
-  _newPc() {
+  _newPc(tryRelay) {
     this._closePc();
-    const pc = new RTCPeerConnection(this.room.iceConfig());
+    this.setState(this.attempt >= 3 || this.failures >= 2 ? 'failed' : 'connecting');
+    const config = this.room.iceConfig(tryRelay);
+    let pc;
+    try { pc = new RTCPeerConnection(config); }
+    catch (e) {
+      // Ошибка в адресе из приглашения не должна ломать прямой звонок.
+      // При обязательной ретрансляции выходить напрямую нельзя.
+      if (config.iceTransportPolicy === 'relay' || !this.room.turn?.urls) throw e;
+      pc = new RTCPeerConnection({ ...config, iceServers: [{ urls: STUN }] });
+    }
     this.pc = pc;
     this.dc = pc.createDataChannel('ctl', { negotiated: true, id: 0, ordered: true });
     this._wireDc(this.dc);
@@ -1048,110 +1102,238 @@ class Conn {
     this.remotePaused = false;
     this.frozen = false;
     this.lastFrames = -1;
+    this.qPrev = null;
+    this.q = null;
     this.fdc = pc.createDataChannel('file', { negotiated: true, id: 1, ordered: true });
     this._wireFile(this.fdc);
     pc.onconnectionstatechange = () => this._onPcState(pc);
     pc.oniceconnectionstatechange = () => this._onPcState(pc);
     this.info.local = new Set();
     this.info.remote = new Set();
+    this.info.blocked = false;
     this.descSent = false;
-    this.lateSent = 0;
+    this.mediaStalls = 0;
     this.pendingIce = [];
+    this.lateIce = [];
+    pc.onicegatheringstatechange = () => {
+      if (pc === this.pc && pc.iceGatheringState === 'complete') this._checkBlocked(pc);
+    };
     pc.onicecandidate = (e) => {
       if (pc !== this.pc || !e.candidate) return;
       const type = e.candidate.type || (/ typ (\w+)/.exec(e.candidate.candidate) || [])[1];
-      if (type) this.info.local.add(type);
+      if (type) { this.info.local.add(type); this.info.blocked = false; }
       // Адрес нашёлся уже после отправки предложения — досылаем его отдельно (медленный STUN или ретранслятор).
-      if (this.descSent && this.lateSent < 12) {
-        this.lateSent++;
-        this._peer().then((peer) => this.room.channel.send('ice', { sid: this.sid, c: e.candidate.toJSON() }, peer)).catch(() => {});
+      if (this.descSent && this.lateIce.length < 12) {
+        const c = e.candidate.toJSON();
+        this.lateIce.push(c);
+        this._sendIce(pc, c);
+        // Ответ мог прийти раньше последнего адреса. Даже после обмена
+        // описаниями повторяем поздние адреса один раз до открытия канала.
+        clearTimeout(this.iceTimer);
+        this.iceTimer = setTimeout(() => {
+          if (pc === this.pc && !this.ready) for (const addr of this.lateIce) this._sendIce(pc, addr);
+        }, RESEND_AFTER);
       }
     };
     return pc;
+  }
+
+  async _sendIce(pc, c) {
+    try {
+      const peer = await this._peer();
+      if (pc === this.pc) await this.room.channel.send('ice', { sid: this.sid, c }, peer);
+    } catch {}
   }
 
   _noteRemote(sdp) {
     for (const m of sdp.matchAll(/ typ (\w+)/g)) this.info.remote.add(m[1]);
   }
 
-  // В описании нет ни одного адреса: браузер запретил прямую связь (часто так делает VPN-расширение).
+  // Пока сбор не завершён, адрес ещё может прийти от медленного сервера.
   _checkBlocked(pc) {
-    this.info.blocked = !/a=candidate:/.test(pc.localDescription?.sdp || '');
-    if (this.info.blocked) this.room.emit('blocked', { id: this.id });
+    const blocked = pc.iceGatheringState === 'complete' && !/a=candidate:/.test(pc.localDescription?.sdp || '');
+    if (blocked && !this.info.blocked) this.room.emit('blocked', { id: this.id });
+    this.info.blocked = blocked;
   }
 
   async onIce({ sid, c }) {
-    if (this.closed || sid !== this.sid || !this.pc || !c || typeof c.candidate !== 'string' || c.candidate.length > 1000) return;
+    if (this.closed || !isTag(sid) || !c || typeof c.candidate !== 'string' || c.candidate.length > 1000) return;
+    // Маленькое сообщение с адресом иногда обгоняет сжатое предложение.
+    if (sid !== this.sid) {
+      if (this.initiator || this.recentOffers.has(sid)) return;
+      if (!this.earlyIce.has(sid)) {
+        if (this.earlyIce.size >= 3) this.earlyIce.delete(this.earlyIce.keys().next().value);
+        this.earlyIce.set(sid, []);
+      }
+      const list = this.earlyIce.get(sid);
+      if (list.length < 12) list.push(c);
+      return;
+    }
+    if (!this.pc) return;
+    if (this.pc.remoteDescription?.sdp.includes('a=' + c.candidate) || this.pendingIce.some((p) => p.candidate === c.candidate)) return;
     const t = (/ typ (\w+)/.exec(c.candidate) || [])[1];
     if (t) this.info.remote.add(t);
     if (!this.pc.remoteDescription) { if (this.pendingIce.length < 20) this.pendingIce.push(c); return; }
     try { await this.pc.addIceCandidate(c); } catch {}
   }
 
-  async _flushIce() {
+  async _flushIce(pc) {
     const list = this.pendingIce;
     this.pendingIce = [];
-    for (const c of list) { try { await this.pc?.addIceCandidate(c); } catch {} }
+    for (const c of list) { if (pc !== this.pc) return; try { await pc.addIceCandidate(c); } catch {} }
+  }
+
+  // ICE проверяет только путь. До завершения шифрования и открытия канала
+  // управления собеседники ещё не могут обменяться состоянием камеры и микрофона.
+  get ready() {
+    const pc = this.pc;
+    if (!pc || this.dc?.readyState !== 'open') return false;
+    if (['failed', 'disconnected', 'closed'].includes(pc.iceConnectionState)) return false;
+    return pc.connectionState ? pc.connectionState === 'connected'
+      : ['connected', 'completed'].includes(pc.iceConnectionState);
   }
 
   _onPcState(pc) {
     if (pc !== this.pc) return;
     const s = pc.connectionState || pc.iceConnectionState;
-    if (s === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+    if (this.ready) {
       clearTimeout(this.timer);
+      clearTimeout(this.resendTimer);
       this.attempt = 0;
       this.failures = 0;
       this.setState('connected');
       this.tune();
-    } else if (s === 'failed') {
+    } else if (s === 'failed' || pc.iceConnectionState === 'failed') {
+      if (this.failedPc === pc) return;
+      this.failedPc = pc;
       this.failures++;
       // Ответная сторона тоже должна честно показать, что напрямую не выходит.
       this.setState(this.attempt >= 2 || this.failures >= 2 ? 'failed' : 'connecting');
-      this._scheduleRetry(1000);
-    } else if (s === 'disconnected') {
+      this._scheduleRetry(Math.min(1000 * this.failures, 8000));
+    } else if (s === 'disconnected' || pc.iceConnectionState === 'disconnected') {
       this.setState('connecting');
-      this._scheduleRetry(7000, true);
+      this._scheduleRetry(5000);
     }
   }
 
-  _scheduleRetry(ms, onlyIfStillDown = false) {
+  _scheduleRetry(ms) {
+    if (this.closed || this.ready) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      if (onlyIfStillDown && this.pc && ['connected'].includes(this.pc.connectionState)) return;
+      if (this.closed || this.ready) return;
       if (this.initiator) this.makeOffer();
       else this._askRestart();
     }, ms);
   }
 
   async _askRestart(force = false) {
-    if (this.closed || (this.state === 'connected' && !force)) return;
-    try { await this.room.channel.send('restart', {}, await this._peer()); } catch {}
-    this._scheduleRetry(20000, true);
+    if (this.closed || (this.ready && !force)) return;
+    const sid = this.sid;
+    this._scheduleRetry(12000);
+    try {
+      const peer = await this._peer();
+      if (this.closed || sid !== this.sid || (this.ready && !force)) return;
+      await this.room.channel.send('restart', { sid }, peer);
+      // У зависшего звонка канал управления ещё открыт. Таймер обычного
+      // восстановления не сработает, поэтому повторяем сам запрос один раз.
+      if (force && this.ready && sid === this.sid) {
+        clearTimeout(this.restartTimer);
+        this.restartTimer = setTimeout(() => {
+          if (!this.closed && sid === this.sid) this.room.channel.send('restart', { sid }, peer).catch(() => {});
+        }, RESEND_AFTER);
+      }
+    } catch {}
+  }
+
+  retry() {
+    if (this.closed) return;
+    if (this.room.channel?.online) this.nudge(true);
+    else {
+      this.retryPending = true;
+      this.room.nudge(true);
+    }
   }
 
   nudge(force = false) {
     if (this.closed) return;
+    this.retryPending = false;
+    if (!this.ready && this.state === 'connected') this.setState('connecting');
     if (this.initiator) { if (force || Date.now() - (this.lastOfferAt || 0) > 5000) this.makeOffer(); }
     else this._askRestart(force);
   }
 
-  onRestartRequest() {
+  onRestartRequest({ sid } = {}) {
     if (!this.initiator || this.closed) return;
-    // Новое устройство хозяина ещё не соединено с гостем: просьбу выполняем, даже если старое было «на связи».
-    if (this.state === 'connected' && this.pc?.connectionState === 'connected' && this.room.isHost === false) return;
-    if (Date.now() - (this.lastOfferAt || 0) < 5000) return;
+    // Запрос от прошлой попытки не должен оборвать новый звонок.
+    if (sid && sid !== this.sid) return;
+    if (this.ready && !sid && !this.room.isHost && this.id !== this.room.hostId) return;
+    if (Date.now() - (this.lastOfferAt || 0) < 5000 && !(sid && this.ready)) return;
     this.makeOffer();
   }
 
-  async makeOffer() {
+  // Повторяем описание того же сеанса вместе с адресами, успевшими появиться позже.
+  // Таймер запускается до отправки: оба посредника могут быть временно недоступны.
+  async _sendDescription(pc, repeat = 0) {
+    if (this.closed || pc !== this.pc || this.ready || !pc?.localDescription) return;
+    const { type, sdp } = pc.localDescription;
+    if (type === 'offer' && pc.remoteDescription) return;
+    clearTimeout(this.resendTimer);
+    if (repeat < 2) this.resendTimer = setTimeout(() => this._sendDescription(pc, repeat + 1), RESEND_AFTER * (repeat + 1));
+    this.descSent = true;
+    try {
+      const peer = await this._peer();
+      if (pc !== this.pc || this.ready) return;
+      const body = { sid: this.sid, sdp };
+      if (type === 'offer') {
+        body.started = this.lastOfferAt;
+        if (this.room.isHost) body.hs = this.room.session;
+        body.relay = this.tryRelay;
+      }
+      await this.room.channel.send(type, body, peer);
+    } catch { /* повтор и полная пересборка уже запланированы */ }
+  }
+
+  makeOffer() {
     if (this.closed) return;
+    this.lastOfferAt = Date.now();
+    const relay = this.attempt > 0 && this.pc?.remoteDescription && !this.tryRelay &&
+      this.info.local.has('relay') && this.info.remote.has('relay');
+    return this._negotiate(C.b64u(C.randomBytes(9)), null, relay);
+  }
+
+  onOffer({ sid, sdp, relay, hs }, stamp) {
+    if (this.closed || this.initiator || !isTag(sid) || typeof sdp !== 'string' || sdp.length > 100000) return;
+    if (this.recentOffers.has(sid)) return;
+    // При переходе хозяина на другое устройство часы могут отличаться.
+    if (this.id === this.room.hostId && hs && hs !== this.room.hostSession) return;
+    const session = this.id === this.room.hostId ? this.room.hostSession : null;
+    if (session === this.offerSession && stamp < this.lastRemoteOfferAt) return;
+    this.offerSession = session;
+    this.lastRemoteOfferAt = stamp;
+    this.recentOffers.add(sid);
+    while (this.recentOffers.size > 16) this.recentOffers.delete(this.recentOffers.values().next().value);
+    return this._negotiate(sid, sdp, relay === true && this.info.local.has('relay'));
+  }
+
+  async _negotiate(sid, sdp, relay) {
     clearTimeout(this.timer);
     this.attempt++;
-    this.lastOfferAt = Date.now();
-    if (this.attempt > 1) this.setState(this.attempt > 3 ? 'failed' : 'connecting');
-    const sid = C.b64u(C.randomBytes(9));
     this.sid = sid;
-    const pc = this._newPc();
+    this.tryRelay = !!(relay && this.room.turn?.urls);
+    try {
+      const pc = this._newPc(this.tryRelay);
+      this._scheduleRetry(Math.min(15000 + (this.attempt - 1) * 5000, 30000));
+      if (this.initiator) await this._offer(pc);
+      else await this._answer(pc, sid, sdp);
+    } catch {
+      if (sid !== this.sid || this.closed) return;
+      this.failures++;
+      this.setState(this.failures >= 2 ? 'failed' : 'connecting');
+      this._scheduleRetry(Math.min(2000 * this.failures, 12000));
+    }
+  }
+
+  async _offer(pc) {
     const media = this.room.media;
     SLOTS.forEach((kind, i) => pc.addTransceiver(media.track(i) || kind, { direction: 'sendrecv' }));
     preferRed(pc.getTransceivers()[SLOT.mic]);
@@ -1160,23 +1342,16 @@ class Conn {
     if (pc !== this.pc || this.closed) return;
     this._grabTracks(pc);
     this._checkBlocked(pc);
-    const peer = await this._peer();
-    const offerSdp = pc.localDescription.sdp;
-    this.descSent = true;
-    await this.room.channel.send('offer', { sid, sdp: offerSdp }, peer);
-    const wait = Math.min(15000 * this.attempt, 45000);
-    this._scheduleRetry(wait, true);
+    await this._sendDescription(pc);
   }
 
-  async onOffer({ sid, sdp }) {
-    if (this.closed || this.initiator || typeof sid !== 'string' || typeof sdp !== 'string' || sdp.length > 100000) return;
-    if (sid === this.sid) return;
-    clearTimeout(this.timer);
-    this.sid = sid;
-    const pc = this._newPc();
+  async _answer(pc, sid, sdp) {
+    for (const c of this.earlyIce.get(sid) || []) await this.onIce({ sid, c });
+    this.earlyIce.delete(sid);
     await pc.setRemoteDescription({ type: 'offer', sdp });
+    if (pc !== this.pc) return;
     this._noteRemote(sdp);
-    await this._flushIce();
+    await this._flushIce(pc);
     const media = this.room.media;
     const trs = pc.getTransceivers();
     preferRed(trs[SLOT.mic]);
@@ -1189,20 +1364,21 @@ class Conn {
     if (pc !== this.pc || this.closed) return;
     this._grabTracks(pc);
     this._checkBlocked(pc);
-    const peer = await this._peer();
-    const answerSdp = pc.localDescription.sdp;
-    this.descSent = true;
-    await this.room.channel.send('answer', { sid, sdp: answerSdp }, peer);
-    this._scheduleRetry(30000, true);
+    await this._sendDescription(pc);
   }
 
   async onAnswer({ sid, sdp }) {
     if (this.closed || !this.initiator || sid !== this.sid || typeof sdp !== 'string' || sdp.length > 100000) return;
-    if (!this.pc || this.pc.signalingState !== 'have-local-offer') return;
-    await this.pc.setRemoteDescription({ type: 'answer', sdp });
+    const pc = this.pc;
+    if (!pc || pc.signalingState !== 'have-local-offer' || this.applyingAnswer === pc) return;
+    this.applyingAnswer = pc;
+    try { await pc.setRemoteDescription({ type: 'answer', sdp }); }
+    finally { if (this.applyingAnswer === pc) this.applyingAnswer = null; }
+    if (pc !== this.pc) return;
+    clearTimeout(this.resendTimer);
     this._noteRemote(sdp);
-    await this._flushIce();
-    this._grabTracks(this.pc);
+    await this._flushIce(pc);
+    if (pc === this.pc) this._grabTracks(pc);
   }
 
   _grabTracks(pc) {
@@ -1244,10 +1420,18 @@ class Conn {
 
   _wireDc(dc) {
     dc.onopen = () => {
+      if (dc !== this.dc) return;
       this.lastAlive = Date.now();
       this.sendDc(this.room.localState());
+      this._onPcState(this.pc);
+    };
+    dc.onclose = () => {
+      if (dc !== this.dc || this.closed || this.state !== 'connected') return;
+      this.setState('connecting');
+      this._scheduleRetry(1500);
     };
     dc.onmessage = (e) => {
+      if (dc !== this.dc) return;
       if (typeof e.data !== 'string' || e.data.length > 8000) return;
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
@@ -1400,10 +1584,21 @@ class Conn {
       if (s.type === 'remote-inbound-rtp' && s.kind === 'video' && typeof s.fractionLost === 'number') vloss = Math.max(vloss || 0, s.fractionLost);
       if (s.type === 'inbound-rtp' && s.kind === 'video' && (s.mid === camMid || camMid == null)) frames = (frames || 0) + (s.framesDecoded || 0);
     });
+    // Бывает, что служебный канал жив, но с обеих включённых дорожек
+    // ничего не приходит. Одна выключенная камера или пауза не повод рвать звонок.
+    const stalled = this.ready && this.remote.mic && this.remote.cam && !this.remotePaused &&
+      !this.remote.screen && !globalThis.document?.hidden && this.qPrev?.recv === recv &&
+      (frames ?? 0) === (this.lastFrames ?? 0);
+    this.mediaStalls = stalled ? (this.mediaStalls || 0) + 1 : 0;
+    if (this.mediaStalls >= 3 && Date.now() - (this.lastMediaRetry || 0) > 60000) {
+      this.lastMediaRetry = Date.now();
+      this.retry();
+      return;
+    }
     this._adaptVideo(bwe, vloss);
     // Видео собеседника застыло: камера у него включена, а новых кадров за 4 секунды нет.
     const frozen = this.remote.cam && !this.remotePaused && frames !== null && frames === this.lastFrames;
-    this.lastFrames = frames ?? -1;
+    this.lastFrames = frames ?? 0;
     if (frozen !== this.frozen) { this.frozen = frozen; this.emit(); }
     const prev = this.qPrev || { lost, recv };
     this.qPrev = { lost, recv };
@@ -1424,14 +1619,26 @@ class Conn {
 
   async stats() {
     if (!this.pc) return null;
-    const r = await this.pc.getStats();
-    let pair = null, local = null, remote = null;
-    r.forEach((s) => { if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') pair = s; });
-    if (pair) { local = r.get(pair.localCandidateId); remote = r.get(pair.remoteCandidateId); }
+    const pc = this.pc;
+    const r = await pc.getStats();
+    if (pc !== this.pc) return null;
+    let selected = null, nominated = null;
+    r.forEach((s) => {
+      if (s.type === 'transport' && s.selectedCandidatePairId) selected = r.get(s.selectedCandidatePairId);
+      if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') nominated = s;
+    });
+    const pair = selected || nominated;
+    if (!pair) return null;
+    const local = r.get(pair.localCandidateId), remote = r.get(pair.remoteCandidateId);
+    if (!local || !remote) return null;
     return { relay: local?.candidateType === 'relay' || remote?.candidateType === 'relay', rtt: pair?.currentRoundTripTime };
   }
 
   _closePc() {
+    clearTimeout(this.resendTimer);
+    clearTimeout(this.restartTimer);
+    clearTimeout(this.iceTimer);
+    this.failedPc = null;
     if (this.pc) {
       this.pc.onconnectionstatechange = null;
       this.pc.oniceconnectionstatechange = null;

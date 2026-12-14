@@ -35,6 +35,27 @@ assert(hk1.id === hk2.id, 'код хозяина даёт того же хозя
 assert(hk1.id !== hk3.id, 'тот же код в другой комнате — другой хозяин');
 assert(await C.verify(await C.importPeer(hk1.pk), C.enc('x'), await C.sign(hk2, C.enc('x'))), 'ключ хозяина из кода подписывает правильно');
 
+// Браузер знает потоки сжатия, но не формат deflate-raw. Проверяем передачу
+// в обе стороны с обычным клиентом, без отправки тестовых данных в сеть.
+const original = globalThis.CompressionStream;
+try {
+  globalThis.CompressionStream = class { constructor() { throw new TypeError('unsupported format'); } };
+  const { SecureChannel: Limited } = await import('../web/js/signal.js?limited');
+  let received, bytes;
+  const limited = new Limited(room, a, { onMessage: (m) => { received = m; } });
+  const normal = new SecureChannel(room, b, { onMessage: (m) => { received = m; } });
+  limited.links = normal.links = [{ publish: (data) => { bytes = data; return true; } }];
+  await limited.send('knock', {}, await limited.learn(b.pk));
+  await normal._onRaw(bytes);
+  const sdp = 'y'.repeat(9000);
+  await normal.send('offer', { sdp }, await normal.learn(a.pk));
+  await limited._onRaw(bytes);
+  assert(received.type === 'offer' && received.body.sdp === sdp, 'без deflate-raw получено предложение звонка');
+  await limited.send('answer', { sdp }, await limited.learn(b.pk));
+  await normal._onRaw(bytes);
+  assert(received.type === 'answer' && received.body.sdp === sdp, 'без deflate-raw получен ответ на предложение');
+} finally { globalThis.CompressionStream = original; }
+
 // Канал через посредников
 const got = { b: [], eve: [] };
 const chA = new SecureChannel(room, a);

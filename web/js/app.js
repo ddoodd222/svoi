@@ -2,7 +2,7 @@
 
 import { h, icon, replace, clear, initials } from './dom.js';
 import * as C from './crypto.js';
-import { Room, MAX_MEMBERS, SLOT, REACTIONS, IMG_MAX } from './room.js';
+import { Room, MAX_MEMBERS, SLOT, REACTIONS, IMG_MAX, turnUrls } from './room.js';
 import { LocalMedia, canBeautify } from './media.js';
 import { VOICES, voiceParts, toggleVoice, parseVoice } from './voices.js';
 import { Games, GAMES } from './games/session.js';
@@ -680,6 +680,15 @@ async function keepAwake() {
     call.wake = await navigator.wakeLock.request('screen');
   } catch {}
 }
+window.addEventListener('online', () => call?.room.nudge(true));
+// В некоторых браузерах Wi-Fi сменяется мобильной сетью без события offline.
+// Изменения оценки скорости сами по себе не повод заново открывать соединения.
+let networkType = navigator.connection?.type;
+navigator.connection?.addEventListener('change', () => {
+  const type = navigator.connection.type;
+  if (type && type !== networkType && type !== 'none') call?.room.nudge(true);
+  networkType = type;
+});
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible' || !call) return;
   call.room.nudge();
@@ -701,7 +710,7 @@ function onMembers() {
   c.prevMembers = now;
   c.names = new Map([...room.members.values()].map((m) => [m.id, m.name]));
   scheduleRender();
-  if (c.panel === 'people') renderPanel();
+  if (c.panel === 'people' || (c.panel === 'settings' && c.settingsTab === 'net')) renderPanel();
 }
 
 // ----- плитки -----
@@ -877,8 +886,7 @@ function renderStage() {
     let bad = false;
     if (!me && conn) {
       if (conn.state === 'connecting') stateText = 'Соединяемся…';
-      if (conn.state === 'failed') { stateText = 'Не удаётся соединиться напрямую'; bad = true; }
-      if (conn.state !== 'connected' && room.channel?.isLegacy(m.id)) { stateText = 'У собеседника старая версия. Пусть обновит приложение'; bad = true; }
+      if (conn.state === 'failed') { stateText = 'Нет связи. Пробуем снова…'; bad = true; }
       if (conn.state === 'connected' && st.cam && conn.remotePaused) stateText = 'Видео на паузе: слабая связь. Звук идёт';
       else if (conn.state === 'connected' && st.cam && conn.frozen) stateText = 'Видео подтормаживает: слабая связь';
     }
@@ -1303,7 +1311,7 @@ function renderBanners() {
   else if (!c.isHost && c.room.hostOnline === false && dep) list.push(`Хозяин вылетел. Пока его нет, гостей впускает ${dep.name}.`);
   else if (!c.isHost && c.room.hostOnline === false) list.push('Хозяин не в сети. Связь между остальными сохраняется. Через полминуты кто-то из вас станет временным хозяином.');
   if (!c.isHost && c.room.orphan) list.push('Хозяин сменился. Вы в звонке, ждём, пока новый хозяин вас подтвердит. Знакомых он пускает сам.');
-  if (c.signalDownSince && Date.now() - c.signalDownSince > 6000) list.push('Нет связи с посредником. Текущий звонок идёт, но новые участники пока не смогут войти.');
+  if (c.signalDownSince && Date.now() - c.signalDownSince > 6000) list.push('Нет связи с сервером входа. Новые участники пока не смогут войти.');
   replace(c.screen.banners, list.map((t) => h('div', { class: 'banner', text: t })));
 }
 
@@ -1533,7 +1541,7 @@ function peoplePanel(box) {
     h('h3', { text: `В комнате: ${list.length} из ${MAX_MEMBERS}` }),
     h('ul', { class: 'people' }, list.map((m) => {
       let status = m.me ? 'это вы' : '';
-      if (!m.me && m.conn) status = { connecting: 'соединяемся', connected: 'на связи', failed: 'нет прямого соединения' }[m.conn.state] || '';
+      if (!m.me && m.conn) status = { connecting: 'соединяемся', connected: 'на связи', failed: 'пробуем соединиться снова' }[m.conn.state] || '';
       if (!m.me && m.conn?.state === 'connected' && m.conn.q === 'weak') status += ', связь слабая';
       if (!m.me && m.conn?.state === 'connected' && m.conn.q === 'bad') status += ', связь плохая';
       if (m.host) status = (status ? status + ' · ' : '') + 'хозяин';
@@ -1700,7 +1708,7 @@ function securityPanel(box) {
     conns.forEach(async (conn) => {
       const st = await conn.stats().catch(() => null);
       const name = room.members.get(conn.id)?.name || 'Участник';
-      const text = conn.state !== 'connected' ? 'ещё нет соединения' : st?.relay ? 'через ретранслятор, зашифровано' : 'напрямую, зашифровано';
+      const text = !conn.ready ? 'ещё нет соединения' : !st ? 'путь пока неизвестен' : st.relay ? 'через ретранслятор, зашифровано' : 'напрямую, зашифровано';
       const tech = `адреса: свои ${[...conn.info.local].join(', ') || 'нет'}; собеседника ${[...conn.info.remote].join(', ') || 'нет'}; попыток ${conn.attempt}, сбоев ${conn.failures}`;
       ul.append(h('li', {}, h('div', { class: 'who' }, h('b', { raw: name }), h('small', { text }), h('small', { raw: tech })), h('span')));
     });
@@ -1849,15 +1857,29 @@ function videoSoundField() {
 }
 
 function netSettings() {
-  const net = prefs.net;
-  const turn = call.room.turn?.urls;
+  const room = call.room;
+  const turn = room.turn?.urls;
   return h('div', { class: 'stack' },
     h('div', { class: 'field' }, h('span', { text: 'Проверка связи' }),
       h('button', { class: 'btn small', style: { justifySelf: 'start' }, on: { click: () => diagModal() } }, 'Проверить'),
-      h('small', { class: 'hint', text: 'Покажет, пропускает ли ваш интернет звонок. Снимок результата можно прислать тому, кто разбирается.' })),
+      h('small', { class: 'hint', text: 'Покажет, где остановилось подключение и какие серверы отвечают.' })),
+    room.conns.size ? h('div', { class: 'field' },
+      h('span', { text: 'Повторить подключение' }),
+      h('small', { class: 'hint', text: 'Выберите, кого не видно или не слышно. Остальные продолжат разговор.' }),
+      h('ul', { class: 'people' }, room.memberList().filter((m) => m.conn).map((m) =>
+        h('li', {}, h('div', { class: 'who' }, h('b', { raw: m.name })),
+          h('button', { class: 'btn small', 'aria-label': 'Переподключиться к ' + m.name, on: { click: (e) => {
+            const conn = room.conns.get(m.id);
+            if (!conn) { renderPanel(); return; }
+            const button = e.currentTarget;
+            button.disabled = true;
+            setTimeout(() => { button.disabled = false; }, 5000);
+            conn.retry();
+            toast('Пробуем восстановить связь. Оставайтесь в комнате.');
+          } } }, 'Повторить'))))) : null,
     h('div', { class: 'field' }, h('span', { text: 'Ретранслятор' }),
       h('p', { class: 'hint', text: turn
-        ? (net.relayOnly ? 'Подключён. Звонок идёт только через него: собеседники не видят ваш IP-адрес.' : 'Подключён. Помогает, когда напрямую не соединиться.')
+        ? (room.relayOnly ? 'Разрешены звонки только через этот сервер.' : 'Настроен как запасной путь. Нажмите «Проверить», чтобы узнать, отвечает ли он.')
         : 'Не подключён. Добавить можно на главном экране, в настройках соединения.' })),
     h('div', { class: 'field' }, h('span', { text: 'Звонок в фоне' }),
       h('p', { class: 'hint', text: native.available
@@ -1971,6 +1993,14 @@ function networkModal() {
   const save = () => {
     const list = urls.value.split(/[\s,]+/).filter(Boolean);
     if (list.some((u) => !/^turns?:[^\s]+$/.test(u))) { err.hidden = false; err.textContent = 'Адрес начинается с turn: или turns:'; return; }
+    if (relay.checked && !list.length) { err.hidden = false; err.textContent = 'Укажите адрес или снимите галочку «Всегда через ретранслятор».'; return; }
+    if (list.length > 4) { err.hidden = false; err.textContent = 'В приглашение помещается до четырёх адресов.'; return; }
+    if (list.length) {
+      try {
+        const server = { urls: turnUrls(list), username: user.value.trim(), credential: pass.value };
+        new RTCPeerConnection({ iceServers: [server], iceTransportPolicy: 'relay' }).close();
+      } catch { err.hidden = false; err.textContent = 'Проверьте адрес, логин и пароль ретранслятора.'; return; }
+    }
     prefs.net = { turn: list.length ? { urls: list, username: user.value.trim(), credential: pass.value } : null, relayOnly: relay.checked && list.length > 0 };
     close();
   };
@@ -1981,7 +2011,7 @@ function networkModal() {
     h('label', { class: 'field' }, h('span', { text: 'Логин' }), user),
     h('label', { class: 'field' }, h('span', { text: 'Пароль' }), pass),
     h('label', { class: 'check' }, relay, h('span', { text: 'Всегда через ретранслятор. Собеседники не увидят мой IP-адрес, но связь может стать медленнее.' })),
-    h('p', { class: 'hint', text: 'Адрес и логин ретранслятора попадут в ссылки на новые комнаты: так гости тоже смогут им пользоваться.' }),
+    h('p', { class: 'hint', text: 'Гости получат адрес, логин и пароль ретранслятора в ссылке. Используйте отдельный пароль только для звонков.' }),
     err,
     h('div', { class: 'row' }, h('button', { class: 'btn primary', on: { click: save } }, 'Сохранить'), h('button', { class: 'btn', on: { click: () => close() } }, 'Отмена')),
   );
@@ -2075,6 +2105,26 @@ function syncMediaSession() {
 
 const kb = (n) => (n >= 1000 ? Math.round(n / 1000) + ' КБ' : '0,5 КБ');
 
+// Вход в комнату и обмен звуком идут разными путями. Фиксируем состояние
+// сразу при нажатии, до окончания проверки серверов и следующей попытки.
+function callStatus(room) {
+  if (!room?.conns.size) return null;
+  const connections = [...room.conns.values()];
+  const waiting = connections.filter((c) => !c.ready || c.mediaStalls >= 2);
+  const status = (c) => {
+    if (c.ready) return 'Соединение открыто, но звук и видео перестали поступать.';
+    if (!room.channel?.online) return 'Нет связи с сервером входа.';
+    if (c.info.blocked) return 'Браузер не нашёл доступных адресов для звонка.';
+    if (!c.pc?.remoteDescription) return 'Ждём данные для подключения от собеседника.';
+    if (c.tryRelay || room.relayOnly) return 'Пробуем соединиться через ретранслятор.';
+    return 'Данные получены, но соединение для звонка ещё не открылось.';
+  };
+  return h('div', { class: 'stack' },
+    h('h3', { text: 'В момент проверки' }),
+    h('p', { class: 'hint', text: `Соединений с участниками — ${connections.length - waiting.length} из ${connections.length}.` }),
+    [...new Set(waiting.map(status))].map((s) => h('p', { class: 'hint', text: s })));
+}
+
 function diagModal() {
   const out = h('div', { class: 'stack' });
   const rerun = h('button', { class: 'btn small', on: { click: () => run() } }, 'Проверить ещё раз');
@@ -2084,13 +2134,17 @@ function diagModal() {
 
   async function run() {
     rerun.disabled = true;
+    const room = call?.room;
+    const net = room || prefs.net;
+    const servers = net.relayOnly ? [] : STUN;
     const brokerList = h('ul', { class: 'people' });
     const stunList = h('ul', { class: 'people' });
     const verdict = h('div', { class: 'stack' });
     replace(out,
       h('p', { class: 'hint', raw: `${navigator.userAgent.match(/(Android [\d.]+|Mac OS X [\d_]+|Windows NT [\d.]+|iPhone OS [\d_]+)/)?.[0] || 'устройство'} · ${(navigator.userAgent.match(/(Chrome|Firefox|Version)\/[\d.]+/) || [''])[0]} · ${native.available ? 'приложение' : 'браузер'} · ${new Date().toLocaleTimeString('ru-RU')}` }),
+      callStatus(room),
       h('h3', { text: 'Серверы для просьб войти' }), brokerList,
-      h('h3', { text: 'Определение своего адреса (STUN)' }), stunList,
+      servers.length ? h('h3', { text: 'Определение своего адреса (STUN)' }) : null, stunList,
       verdict);
 
     const brokerRows = BROKERS.map((url) => {
@@ -2103,16 +2157,15 @@ function diagModal() {
       if (r.sizes.length) parts.push(r.sizes.map((x) => `${kb(x.size)} ${x.ok ? 'дошло' : 'НЕ ДОШЛО'}`).join(' · '));
       row.querySelector('small').textContent = parts.join('. ');
     };
-    const stunRows = STUN.map((u) => {
+    const stunRows = servers.map((u) => {
       const row = h('li', {}, h('div', { class: 'who' }, h('b', { raw: u.replace(/^stun:/, '') }), h('small', { text: 'проверяем…' })), h('span'));
       stunList.append(row);
       return row;
     });
 
-    const net = prefs.net;
     const [brokers, stuns, turn] = await Promise.all([
       Promise.all(BROKERS.map((url, i) => checkBroker(url, (r) => showBroker(brokerRows[i], r)))),
-      Promise.all(STUN.map(async (u, i) => {
+      Promise.all(servers.map(async (u, i) => {
         const r = await checkStun(u);
         stunRows[i].querySelector('small').textContent = r.publicMs !== null ? `адрес найден за ${r.publicMs} мс` : (r.types.length ? 'не отвечает' : 'браузер не выдал ни одного адреса');
         return r;
@@ -2125,15 +2178,14 @@ function diagModal() {
     const anyBroker = brokers.some((b) => b.ok);
     const frozen = brokers.filter((b) => b.connectMs !== null && !b.ok);
     if (!brokers.some((b) => b.connectMs !== null)) says.push('Ни один сервер для просьб войти недоступен. Без них гости не смогут попроситься в комнату. Попробуйте другую сеть или VPN.');
-    else if (frozen.length) says.push(`Сервер ${frozen.map((b) => b.name).join(', ')} подключается, но крупные посылки не доходят. Это ограничение провайдера.${anyBroker ? ' Другой сервер работает, звонок пройдёт через него.' : ' Приложение его обходит: сжимает сообщения и часто переподключается. Соединяться будет на несколько секунд дольше.'}`);
+    else if (frozen.length) says.push(`Не все сообщения дошли через ${frozen.map((b) => b.name).join(', ')}.${anyBroker ? ' Другой сервер передал все сообщения.' : ' Из-за этого вход и подключение могут занять больше времени.'}`);
     else says.push('Серверы для просьб войти работают.');
-    const allTypes = new Set(stuns.flatMap((s) => s.types));
-    if (!allTypes.size) says.push('Браузер не выдаёт ни одного сетевого адреса. Так бывает, когда VPN-расширение включает защиту WebRTC. Выключите её для этого сайта или подключите ретранслятор.');
-    else if (!stuns.some((s) => s.publicMs !== null)) says.push('Устройство не может узнать свой адрес в интернете. Звонок сработает только внутри одной сети Wi-Fi. Для звонков через интернет нужен ретранслятор.');
-    else says.push('Своё место в интернете устройство определяет.');
-    const seen = [...new Set(stuns.flatMap((s) => s.addrs || []))];
-    if (seen.length) says.push(`Адрес, который видят собеседники при прямой связи: ${seen.join(', ')}. Сравните его с адресом в вашем VPN. Не совпадает — звонок идёт мимо VPN.`);
-    if (turn) says.push(turn.publicMs !== null ? 'Ретранслятор отвечает.' : 'Ретранслятор из настроек не отвечает. Проверьте адрес, логин и пароль.');
+    if (stuns.length) says.push(stuns.some((s) => s.publicMs !== null)
+      ? 'Устройство нашло внешний адрес. Это ещё не гарантирует соединение с собеседником.'
+      : 'Внешний адрес найти не удалось. Прямая связь между разными сетями может не работать.');
+    if (!turn) says.push('Ретранслятор не настроен. Если напрямую не получается, попросите хозяина подключить его.');
+    else if (turn.error) says.push('Браузер не принял настройки ретранслятора. Проверьте адрес, логин и пароль.');
+    else says.push(turn.publicMs !== null ? 'Ретранслятор выдал адрес для звонка.' : 'Ретранслятор не выдал адрес. Проверьте сеть, адрес сервера, логин и пароль.');
     replace(verdict, h('h3', { text: 'Итог' }), says.map((t) => h('p', { class: 'hint', text: t })));
     rerun.disabled = false;
   }

@@ -90,7 +90,15 @@ export class MqttLink {
   }
 
   // Вкладка вернулась из фона: не ждать паузы между попытками, подключиться сразу.
-  wake() {
+  wake(networkChanged = false) {
+    if (networkChanged && !this.stopped) {
+      this.stop();
+      this.tight = this.rotate;
+      this.probed = false;
+      this.backoff = 1000;
+      this.start();
+      return;
+    }
     if (this.stopped || this.cur) return;
     clearTimeout(this.retryTimer);
     this.backoff = 1000;

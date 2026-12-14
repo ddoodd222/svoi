@@ -151,9 +151,12 @@ try {
       window.__qualityObserver?.disconnect();
       for (const restore of window.__qualityRestore || []) restore();
     });
+    // Остановка дорожки синхронная, надпись на кнопке обновляется на следующем
+    // кадре. Не пропускать включение камеры, если кнопка ещё не перерисовалась.
     for (const p of [host, g1]) {
-      const off = await p.$('button[aria-label="Включить камеру"]');
-      if (off) await off.click();
+      await p.waitForSelector('button[aria-label="Включить камеру"]', { timeout: 5000 });
+      await p.click('button[aria-label="Включить камеру"]');
+      await p.waitForSelector('button[aria-label="Выключить камеру"]', { timeout: 10000 });
     }
   }
   for (const p of [host, g1]) await waitFor(p, () => [...document.querySelectorAll('.tile.remote video')].some((v) => !v.hidden && v.videoWidth > 0),
